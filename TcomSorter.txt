@@ -1,0 +1,566 @@
+#!/usr/bin/env python3
+"""
+Texture Sorter - Deep rewrite (light UI, robust parsing, canonical rename + dedupe)
+
+Features:
+- Recognizes TCom_ and TexturesCom_ prefixes (case-insensitive)
+- Treats underscores and CamelCase as word boundaries
+- Normalizes filenames by removing trailing (1), (2), ... where safe
+- Moves textures into Category/Subcategory folders
+- If destination contains identical content -> source is removed (no duplicates)
+- If destination exists but differs -> keeps both with a safe unique name
+- Cleanup button: canonicalizes (removes (n)), then deduplicates by file-hash
+- Threaded operations so the UI remains responsive
+- Live operation log in the GUI
+"""
+
+import os
+import re
+import shutil
+import threading
+import hashlib
+import queue
+import time
+import tkinter as tk
+from tkinter import filedialog, messagebox, scrolledtext
+from datetime import datetime
+
+# ---------- Config ----------
+VALID_EXTS = ('.jpg', '.jpeg', '.png', '.tga', '.bmp', '.exr', '.hdr')
+DEFAULT_UNSORTED = "Unsorted"
+UNKNOWN_SUB = "_unspecified"
+
+# token regex: split CamelCase tokens (keeps acronyms)
+CAMEL_TOKEN_RE = re.compile(r'[A-Z][a-z0-9]*|[A-Z]+(?![a-z])')
+
+# prefixes to recognize (case-insensitive)
+PREFIXES = ('tcom_', 'texturescom_')
+
+# regex to strip trailing (n) in filenames: e.g. name(1)
+TRAILING_INDEX_RE = re.compile(r'\(\d+\)$')
+
+# ---------- Utility functions ----------
+
+def now_stamp():
+    return datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+
+def sha256_of_file(path, block_size=65536):
+    h = hashlib.sha256()
+    with open(path, 'rb') as fh:
+        for block in iter(lambda: fh.read(block_size), b''):
+            h.update(block)
+    return h.hexdigest()
+
+def remove_trailing_index(base_name):
+    """Remove a trailing (number) from a base filename (no extension)."""
+    return TRAILING_INDEX_RE.sub('', base_name)
+
+def unique_path(path):
+    """Return a unique path by adding (1), (2), ... before extension if needed."""
+    if not os.path.exists(path):
+        return path
+    base, ext = os.path.splitext(path)
+    i = 1
+    while True:
+        candidate = f"{base}({i}){ext}"
+        if not os.path.exists(candidate):
+            return candidate
+        i += 1
+
+# ---------- Parsing logic ----------
+
+def parse_tcom_filename(filename):
+    """
+    Robust parser for:
+      - TCom_FooBar0123_M.jpg
+      - TexturesCom_Wood_PlanksOld001_M.png
+      - TCom_WoodsPlanks(1).jpg (handles canonicalization elsewhere)
+    Returns (category, subcategory) or None if no match.
+    """
+    name, ext = os.path.splitext(filename)
+    if ext.lower() not in VALID_EXTS:
+        return None
+
+    low = name.lower()
+    prefix_len = None
+    for p in PREFIXES:
+        if low.startswith(p):
+            prefix_len = len(p)
+            break
+    if prefix_len is None:
+        return None
+
+    core = name[prefix_len:]  # preserve original-case for Camel splitting
+    # cut at the first digit (numbers denote the trail)
+    m = re.search(r'\d', core)
+    if m:
+        text_part = core[:m.start()]
+    else:
+        # no digits — use whole core (strip trailing underscores)
+        text_part = core
+    text_part = text_part.strip('_')
+    if not text_part:
+        return None
+
+    # split on underscores first, then CamelCase each chunk
+    parts = []
+    for chunk in text_part.split('_'):
+        if not chunk:
+            continue
+        tokens = CAMEL_TOKEN_RE.findall(chunk)
+        if tokens:
+            parts.extend(tokens)
+        else:
+            # fallback: use chunk as-is (case-preserving)
+            parts.append(chunk)
+
+    if not parts:
+        return None
+
+    category = parts[0]
+    sub_tokens = parts[1:]
+    subcategory = ''.join(sub_tokens) if sub_tokens else UNKNOWN_SUB
+    return category, subcategory
+
+# ---------- Files listing ----------
+
+def list_all_files(root_folder):
+    out = []
+    for dirpath, _, filenames in os.walk(root_folder):
+        for f in filenames:
+            out.append(os.path.join(dirpath, f))
+    return out
+
+# ---------- Sorting operation ----------
+
+def sort_textures_worker(base_folder, logger_fn, stop_event):
+    """
+    Moves files into Category/Subcategory under base_folder.
+    Normalizes filenames by removing (n) where it can be safely applied.
+    Avoids duplication by checking content hash.
+    """
+    logger_fn(f"Sorting started: {base_folder}")
+    files = list_all_files(base_folder)
+    # compute a snapshot to avoid confusion when renaming/moving during loop
+    files = sorted(files, key=lambda p: p.lower())
+
+    moved = 0
+    removed = 0
+    renamed = 0
+
+    for src in files:
+        if stop_event.is_set():
+            logger_fn("Sorting cancelled by user.")
+            break
+        if os.path.isdir(src):
+            continue
+        _, ext = os.path.splitext(src)
+        if ext.lower() not in VALID_EXTS:
+            continue
+
+        filename = os.path.basename(src)
+
+        # canonical filename = remove trailing (n) e.g. name(1).jpg -> name.jpg
+        base, ext = os.path.splitext(filename)
+        canonical_base = remove_trailing_index(base)
+        canonical_filename = canonical_base + ext
+
+        # parse category/subcategory using canonical filename (so TCom_xxx(1).jpg works)
+        parsed = parse_tcom_filename(canonical_filename)
+        if parsed is None:
+            target_dir = os.path.join(base_folder, DEFAULT_UNSORTED)
+        else:
+            category, sub = parsed
+            target_dir = os.path.join(base_folder, category, sub)
+
+        os.makedirs(target_dir, exist_ok=True)
+        dst_candidate = os.path.join(target_dir, canonical_filename)
+
+        src_abs = os.path.abspath(src)
+        dst_abs = os.path.abspath(dst_candidate)
+
+        # If source already at the exact destination path, skip
+        if os.path.normcase(src_abs) == os.path.normcase(dst_abs):
+            logger_fn(f"Already correct: {os.path.relpath(src_abs, base_folder)}")
+            continue
+
+        # If destination exists:
+        if os.path.exists(dst_abs):
+            # compare content hashes
+            try:
+                src_hash = sha256_of_file(src_abs)
+                dst_hash = sha256_of_file(dst_abs)
+            except Exception as e:
+                logger_fn(f"Hash error for {os.path.basename(src_abs)}: {e}")
+                # fallback: don't delete; produce unique filename
+                unique_dst = unique_path(dst_abs)
+                try:
+                    shutil.move(src_abs, unique_dst)
+                    moved += 1
+                    logger_fn(f"Moved (unique fallback): {os.path.relpath(src_abs, base_folder)} -> {os.path.relpath(unique_dst, base_folder)}")
+                except Exception as ex:
+                    logger_fn(f"Failed to move {src_abs} -> {unique_dst}: {ex}")
+                continue
+
+            if src_hash == dst_hash:
+                # identical content: delete the src file (we keep the dst canonical)
+                try:
+                    os.remove(src_abs)
+                    removed += 1
+                    logger_fn(f"Removed duplicate (identical): {os.path.relpath(src_abs, base_folder)} (keeps {os.path.relpath(dst_abs, base_folder)})")
+                except Exception as e:
+                    logger_fn(f"Failed to remove duplicate {src_abs}: {e}")
+                continue
+            else:
+                # different content but same canonical filename exists.
+                # try to rename src by canonical name if src had (n) — but conflict different: create unique name
+                # prefer naming: <canonical>(dup1).ext
+                base_no_ext = os.path.splitext(dst_abs)[0]
+                i = 1
+                while True:
+                    alt = f"{base_no_ext}_dup{i}{ext}"
+                    if not os.path.exists(alt):
+                        try:
+                            shutil.move(src_abs, alt)
+                            moved += 1
+                            logger_fn(f"Moved (conflict kept both): {os.path.relpath(src_abs, base_folder)} -> {os.path.relpath(alt, base_folder)}")
+                        except Exception as e:
+                            logger_fn(f"Failed to move {src_abs} -> {alt}: {e}")
+                        break
+                    i += 1
+                continue
+
+        # Destination does not exist yet; attempt to move to canonical filename
+        try:
+            # but if the source name differs (has (n)), rename during move by using dst_abs
+            shutil.move(src_abs, dst_abs)
+            moved += 1
+            # if canonicalization removed a trailing index, we log it as a rename
+            if filename != canonical_filename:
+                renamed += 1
+                logger_fn(f"Renamed while moving: {filename} -> {canonical_filename} -> {os.path.relpath(dst_abs, base_folder)}")
+            else:
+                logger_fn(f"Moved: {os.path.relpath(src_abs, base_folder)} -> {os.path.relpath(dst_abs, base_folder)}")
+        except Exception as e:
+            # if move fails (maybe cross-device), fallback to copy+remove
+            try:
+                shutil.copy2(src_abs, dst_abs)
+                os.remove(src_abs)
+                moved += 1
+                logger_fn(f"Copied+removed (fallback): {os.path.relpath(src_abs, base_folder)} -> {os.path.relpath(dst_abs, base_folder)}")
+            except Exception as ex:
+                logger_fn(f"Failed to move/copy {src_abs} -> {dst_abs}: {ex}")
+
+    # cleanup empty dirs
+    removed_dirs = remove_empty_dirs(base_folder, logger_fn, stop_event)
+    logger_fn(f"Sorting finished. moved={moved}, renamed={renamed}, removed_files={removed}, removed_dirs={removed_dirs}")
+
+def remove_empty_dirs(root_folder, logger_fn=None, stop_event=None):
+    """Walk bottom-up and remove empty directories (except root_folder itself)."""
+    removed = 0
+    for dirpath, dirnames, filenames in os.walk(root_folder, topdown=False):
+        if stop_event and stop_event.is_set():
+            break
+        if dirpath == os.path.abspath(root_folder):
+            continue
+        if not dirnames and not filenames:
+            try:
+                os.rmdir(dirpath)
+                removed += 1
+                if logger_fn:
+                    logger_fn(f"Removed empty folder: {os.path.relpath(dirpath, root_folder)}")
+            except Exception as e:
+                if logger_fn:
+                    logger_fn(f"Failed to remove {os.path.relpath(dirpath, root_folder)}: {e}")
+    return removed
+
+# ---------- Cleanup operation ----------
+
+def cleanup_duplicates_worker(base_folder, logger_fn, stop_event):
+    """
+    Two phases:
+      1) Try to canonicalize names: remove trailing (n) where safe.
+         - If canonical target doesn't exist -> rename
+         - If canonical exists and identical -> delete duplicate
+         - If canonical exists and differs -> move to a safe unique name (keep both)
+      2) Deduplicate by file hash across all files (keep preferred files)
+    """
+    logger_fn(f"Cleanup started: {base_folder}")
+
+    # Phase 1: canonicalize (remove (n))
+    files = list_all_files(base_folder)
+    files = sorted(files, key=lambda p: p.lower())  # deterministic order
+
+    for src in files:
+        if stop_event.is_set():
+            logger_fn("Cleanup cancelled by user.")
+            return
+        if os.path.isdir(src):
+            continue
+        dirname = os.path.dirname(src)
+        filename = os.path.basename(src)
+        base, ext = os.path.splitext(filename)
+        if not TRAILING_INDEX_RE.search(base):
+            # nothing to canonicalize
+            continue
+        canonical_base = remove_trailing_index(base)
+        canonical_name = canonical_base + ext
+        canonical_path = os.path.join(dirname, canonical_name)
+
+        src_abs = os.path.abspath(src)
+        canonical_abs = os.path.abspath(canonical_path)
+
+        # If canonical path does not exist -> rename
+        if not os.path.exists(canonical_abs):
+            try:
+                os.rename(src_abs, canonical_abs)
+                logger_fn(f"Renamed (removed index): {os.path.relpath(src_abs, base_folder)} -> {os.path.relpath(canonical_abs, base_folder)}")
+            except Exception as e:
+                # fallback: attempt move
+                try:
+                    shutil.move(src_abs, canonical_abs)
+                    logger_fn(f"Moved to canonical: {os.path.relpath(src_abs, base_folder)} -> {os.path.relpath(canonical_abs, base_folder)}")
+                except Exception as ex:
+                    logger_fn(f"Failed to canonicalize {os.path.relpath(src_abs, base_folder)}: {ex}")
+            continue
+
+        # canonical exists -> compare content
+        try:
+            src_hash = sha256_of_file(src_abs)
+            dst_hash = sha256_of_file(canonical_abs)
+        except Exception as e:
+            logger_fn(f"Hash error while canonicalizing {os.path.basename(src_abs)}: {e}")
+            continue
+
+        if src_hash == dst_hash:
+            # identical: delete src
+            try:
+                os.remove(src_abs)
+                logger_fn(f"Deleted duplicate (identical) during canonicalize: {os.path.relpath(src_abs, base_folder)}")
+            except Exception as e:
+                logger_fn(f"Failed to delete {os.path.relpath(src_abs, base_folder)}: {e}")
+        else:
+            # different content but same canonical name exists - create safe unique name
+            alt = unique_path(canonical_abs)
+            try:
+                shutil.move(src_abs, alt)
+                logger_fn(f"Canonical conflict: kept both by moving {os.path.relpath(src_abs, base_folder)} -> {os.path.relpath(alt, base_folder)}")
+            except Exception as e:
+                logger_fn(f"Failed to resolve canonical conflict for {os.path.relpath(src_abs, base_folder)}: {e}")
+
+    # Phase 2: deduplicate by file hash (keep one copy per hash)
+    # Build hash -> list(paths)
+    hash_map = {}
+    files = list_all_files(base_folder)
+    for p in files:
+        if stop_event.is_set():
+            logger_fn("Cleanup cancelled by user.")
+            return
+        if os.path.isdir(p):
+            continue
+        try:
+            h = sha256_of_file(p)
+        except Exception as e:
+            logger_fn(f"Failed hash for {os.path.relpath(p, base_folder)}: {e}")
+            continue
+        hash_map.setdefault(h, []).append(p)
+
+    deleted_total = 0
+    for h, paths in hash_map.items():
+        if len(paths) <= 1:
+            continue
+        # sort so that preferred file is first: prefer files without "(n)" in name and shorter names
+        def pref_key(p):
+            name = os.path.basename(p)
+            base, _ = os.path.splitext(name)
+            has_index = bool(TRAILING_INDEX_RE.search(base))
+            return (has_index, len(name), p.lower())
+        paths_sorted = sorted(paths, key=pref_key)
+        keeper = paths_sorted[0]
+        duplicates = paths_sorted[1:]
+        for d in duplicates:
+            try:
+                os.remove(d)
+                deleted_total += 1
+                logger_fn(f"Deleted duplicate (same content): {os.path.relpath(d, base_folder)} (kept {os.path.relpath(keeper, base_folder)})")
+            except Exception as e:
+                logger_fn(f"Failed to delete duplicate {os.path.relpath(d, base_folder)}: {e}")
+
+    removed_dirs = remove_empty_dirs(base_folder, logger_fn, stop_event)
+    logger_fn(f"Cleanup finished. deleted_files={deleted_total}, removed_dirs={removed_dirs}")
+
+# ---------- Thread-safe GUI logging ----------
+
+class GuiLogger:
+    def __init__(self, text_widget, log_file=None):
+        self.text_widget = text_widget
+        self.log_file = log_file
+        self.q = queue.Queue()
+        self._flushing = False
+
+    def log(self, message):
+        line = f"[{now_stamp()}] {message}"
+        # queue it then schedule a flush via .after
+        self.q.put(line)
+        if not self._flushing:
+            self._flushing = True
+            try:
+                self.text_widget.after(50, self._flush)
+            except Exception:
+                # fallback: just write to file if widget is gone
+                self._flush_to_file_only()
+
+    def _flush(self):
+        try:
+            while not self.q.empty():
+                line = self.q.get_nowait()
+                # append to widget safely (tkinter only from main thread)
+                try:
+                    self.text_widget.configure(state='normal')
+                    self.text_widget.insert('end', line + '\n')
+                    self.text_widget.see('end')
+                    self.text_widget.configure(state='disabled')
+                except Exception:
+                    pass
+                if self.log_file:
+                    try:
+                        with open(self.log_file, 'a', encoding='utf-8') as fh:
+                            fh.write(line + '\n')
+                    except Exception:
+                        pass
+            self._flushing = False
+        except Exception:
+            self._flushing = False
+
+    def _flush_to_file_only(self):
+        while not self.q.empty():
+            line = self.q.get()
+            if self.log_file:
+                try:
+                    with open(self.log_file, 'a', encoding='utf-8') as fh:
+                        fh.write(line + '\n')
+                except Exception:
+                    pass
+
+# ---------- GUI App ----------
+
+class TextureSorterApp:
+    def __init__(self, root):
+        self.root = root
+        root.title("Texture Sorter")
+        root.geometry("780x520")
+        root.resizable(True, True)
+
+        # Top row: folder selection
+        top = tk.Frame(root, padx=10, pady=10)
+        top.pack(fill='x')
+        tk.Label(top, text="Folder:", font=('Arial', 10)).pack(side='left')
+        self.folder_var = tk.StringVar()
+        self.folder_entry = tk.Entry(top, textvariable=self.folder_var, width=58, font=('Arial', 10))
+        self.folder_entry.pack(side='left', padx=(8, 6))
+        tk.Button(top, text="Browse", command=self.browse, width=10).pack(side='left')
+
+        # Buttons
+        btn_frame = tk.Frame(root, padx=10, pady=6)
+        btn_frame.pack(fill='x')
+        self.sort_btn = tk.Button(btn_frame, text="SORT TEXTURES", command=self.start_sort, bg='#4caf50', fg='white', font=('Arial', 11, 'bold'), width=20)
+        self.sort_btn.pack(side='left', padx=6)
+        self.cleanup_btn = tk.Button(btn_frame, text="CLEANUP DUPLICATES", command=self.start_cleanup, bg='#f44336', fg='white', font=('Arial', 11, 'bold'), width=20)
+        self.cleanup_btn.pack(side='left', padx=6)
+        self.cancel_btn = tk.Button(btn_frame, text="CANCEL", command=self.cancel_current, bg='#9e9e9e', fg='white', width=12)
+        self.cancel_btn.pack(side='right', padx=6)
+        self.cancel_btn['state'] = 'disabled'
+
+        # Log area
+        self.log_widget = scrolledtext.ScrolledText(root, state='disabled', font=('Consolas', 10), wrap='none')
+        self.log_widget.pack(fill='both', expand=True, padx=10, pady=(6, 10))
+
+        # logger
+        home = os.path.expanduser('~')
+        self.log_file = os.path.join(home, 'texture_sorter_log.txt')
+        self.logger = GuiLogger(self.log_widget, log_file=self.log_file)
+
+        # worker control
+        self.worker_thread = None
+        self.stop_event = threading.Event()
+
+    def browse(self):
+        d = filedialog.askdirectory()
+        if d:
+            self.folder_var.set(d)
+
+    def start_sort(self):
+        folder = self.folder_var.get().strip()
+        if not folder or not os.path.isdir(folder):
+            messagebox.showerror("Invalid folder", "Please select a valid folder to sort.")
+            return
+        if self.worker_thread and self.worker_thread.is_alive():
+            messagebox.showwarning("Busy", "An operation is already running.")
+            return
+        # start worker
+        self.stop_event.clear()
+        self.disable_controls()
+        self.logger.log(f"User started SORT on: {folder}")
+        self.worker_thread = threading.Thread(target=self._run_sort, args=(folder,), daemon=True)
+        self.worker_thread.start()
+
+    def _run_sort(self, folder):
+        try:
+            sort_textures_worker(folder, self.logger.log, self.stop_event)
+        finally:
+            self.logger.log("SORT operation finished.")
+            self.enable_controls()
+
+    def start_cleanup(self):
+        folder = self.folder_var.get().strip()
+        if not folder or not os.path.isdir(folder):
+            messagebox.showerror("Invalid folder", "Please select a valid folder to cleanup.")
+            return
+        if self.worker_thread and self.worker_thread.is_alive():
+            messagebox.showwarning("Busy", "An operation is already running.")
+            return
+        self.stop_event.clear()
+        self.disable_controls()
+        self.logger.log(f"User started CLEANUP on: {folder}")
+        self.worker_thread = threading.Thread(target=self._run_cleanup, args=(folder,), daemon=True)
+        self.worker_thread.start()
+
+    def _run_cleanup(self, folder):
+        try:
+            cleanup_duplicates_worker(folder, self.logger.log, self.stop_event)
+        finally:
+            self.logger.log("CLEANUP operation finished.")
+            self.enable_controls()
+
+    def cancel_current(self):
+        if self.worker_thread and self.worker_thread.is_alive():
+            self.stop_event.set()
+            self.logger.log("Cancellation requested; waiting for worker to stop...")
+            self.cancel_btn['state'] = 'disabled'
+
+    def disable_controls(self):
+        self.sort_btn['state'] = 'disabled'
+        self.cleanup_btn['state'] = 'disabled'
+        self.cancel_btn['state'] = 'normal'
+        self.folder_entry['state'] = 'disabled'
+
+    def enable_controls(self):
+        # schedule on main thread
+        def _enable():
+            self.sort_btn['state'] = 'normal'
+            self.cleanup_btn['state'] = 'normal'
+            self.cancel_btn['state'] = 'disabled'
+            self.folder_entry['state'] = 'normal'
+        try:
+            self.root.after(100, _enable)
+        except Exception:
+            pass
+
+# ---------- Main ----------
+def main():
+    root = tk.Tk()
+    app = TextureSorterApp(root)
+    root.mainloop()
+
+if __name__ == '__main__':
+    main()
